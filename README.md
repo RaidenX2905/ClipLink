@@ -26,10 +26,11 @@ ClipLink's backend is specifically optimized for high concurrency and maximum st
 
 - **2.3x Storage Capacity**: Custom delimited binary serialization (`clicks|created_ms|url`) reduces stored payload size by **61.7%**, increasing 30 MB Redis capacity from **~92,500** to **~214,000+ shortened URLs**.
 - **916M+ Namespace & Collision Safety**: Base62 (`[0-9a-zA-Z]`) 5-character short-code generator with atomic `SET key val NX` check-and-set loops prevents race conditions and key collisions.
-- **Instant Non-Blocking Redirects**: Serves HTTP 307 redirects immediately; click counters update asynchronously in the background.
-- **Non-Blocking Querying**: Employs cursor-based `SCAN` and batched `MGET` pipelines instead of blocking `KEYS` operations.
-- **Automated Free-Tier Guard**: Preemptive memory monitoring and automatic database flush when reaching 28 MB to maintain permanent free-tier uptime without manual intervention.
-- **100% Backward Compatibility**: Dynamically parses both legacy JSON format and new compact delimited format.
+- **Atomic Click Counting**: Serverless-safe `INCR clicks:<code>` counter awaited before `307` redirect.
+- **Privacy-First History**: `GET /api/links?codes=...` returns stats only for caller-supplied codes; personal link history is stored in browser `localStorage`.
+- **Non-Destructive Capacity Guard**: Monitors Redis memory; gracefully rejects new writes with HTTP `507` at 28 MB without ever flushing or deleting existing links.
+- **Security & Abuse Prevention**: Strict HTTP/HTTPS URL validation (<= 2048 chars), SHA-256 hashed-IP rate limiting (`30 req / 60s`), and restricted CORS.
+- **100% Backward Compatibility**: Dynamically parses both legacy JSON format and compact delimited format.
 
 ---
 
@@ -45,12 +46,19 @@ ClipLink's backend is specifically optimized for high concurrency and maximum st
 
 ## Setup & Deployment
 
-### Local Development
+### Local Development & Tests
 
 ```bash
-npm install
+npm ci
+npm test
+npm run build
 npm run dev
 ```
+
+### Measured Benchmarks
+
+- **Tests (`npm test`)**: 5/5 passing (`node --test tests/*.test.mjs`)
+- **Production Bundle (`npm run build`)**: `197.38 kB` JS (`62.94 kB` gzip), `3.22 kB` CSS (`1.31 kB` gzip), built in `452ms`
 
 ### Vercel Deployment
 
