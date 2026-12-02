@@ -1,9 +1,15 @@
-// api/_redis.js - Shared Redis singleton for Vercel serverless functions
+// api/_redis.js - Shared Redis singleton, validation, capacity guard, and serialization
+import { createHash } from "node:crypto";
 import { createClient } from "redis";
 
 let client = null;
 let connectingPromise = null;
-let lastMemoryCheckTime = 0;
+let lastCapacityCheckTime = 0;
+let lastCapacityResult = { ok: true };
+
+const MAX_MEMORY_BYTES = 28 * 1024 * 1024; // 28 MB soft cap for 30 MB free tier
+const MAX_KEYS_SOFT_CAP = 200000;
+const CAPACITY_CHECK_INTERVAL_MS = 60000;
 
 export async function getRedis() {
   if (client && client.isOpen) {
@@ -25,15 +31,16 @@ export async function getRedis() {
       reconnectStrategy: (retries) => {
         if (retries > 3) return new Error("Redis reconnection limit reached");
         return Math.min(retries * 50, 500);
-      }
-    }
+      },
+    },
   });
 
   newClient.on("error", (err) => {
-    console.error("Redis Socket Error:", err.message || err);
+    console.error("Redis Socket Error:", err.message || "connection error");
   });
 
-  connectingPromise = newClient.connect()
+  connectingPromise = newClient
+    .connect()
     .then(() => {
       client = newClient;
       connectingPromise = null;
@@ -48,64 +55,98 @@ export async function getRedis() {
 }
 
 /**
- * Autonomous Free-Tier Guard (30 MB Cap Protection):
- * Checks memory consumption periodically (or on OOM errors).
- * When memory exceeds 28 MB (or key count exceeds 200,000 threshold),
- * it flushes old keys to keep the database active under the free tier without downtime.
+ * Non-destructive Free-Tier Capacity Check:
+ * Never flushes or deletes existing links. Returns { ok: false } when full.
  */
-export async function ensureFreeTierStorageSafety(redisInstance) {
+export async function checkStorageCapacity(redisInstance) {
   const now = Date.now();
-  // Throttle check to at most once every 60 seconds to preserve daily commands
-  if (now - lastMemoryCheckTime < 60000) {
-    return;
+  if (now - lastCapacityCheckTime < CAPACITY_CHECK_INTERVAL_MS) {
+    return lastCapacityResult;
   }
-  lastMemoryCheckTime = now;
+  lastCapacityCheckTime = now;
 
   try {
-    let shouldPurge = false;
-
-    // 1. Try reading Redis memory info if permitted
     try {
       const info = await redisInstance.info("memory");
       const match = info.match(/used_memory:(\d+)/);
       if (match) {
         const usedBytes = parseInt(match[1], 10);
-        // 28 MB threshold (28 * 1024 * 1024 = 29,360,128 bytes)
-        if (usedBytes >= 29360128) {
-          shouldPurge = true;
+        if (usedBytes >= MAX_MEMORY_BYTES) {
+          lastCapacityResult = { ok: false, usedBytes, reason: "Storage capacity reached" };
+          return lastCapacityResult;
         }
+        lastCapacityResult = { ok: true, usedBytes };
+        return lastCapacityResult;
       }
     } catch (_) {
-      // 2. Fallback to dbSize key count check if INFO command is restricted
       const totalKeys = await redisInstance.dbSize();
-      if (totalKeys >= 200000) {
-        shouldPurge = true;
+      if (totalKeys >= MAX_KEYS_SOFT_CAP) {
+        lastCapacityResult = { ok: false, totalKeys, reason: "Key capacity reached" };
+        return lastCapacityResult;
       }
     }
-
-    if (shouldPurge) {
-      console.warn("[Auto-Guard] 30 MB free-tier limit approached. Executing FLUSHDB to maintain uptime...");
-      await redisInstance.flushDb();
-    }
-  } catch (err) {
-    console.warn("[Auto-Guard] Memory check skipped:", err.message || err);
+    lastCapacityResult = { ok: true };
+    return lastCapacityResult;
+  } catch (_) {
+    lastCapacityResult = { ok: true };
+    return lastCapacityResult;
   }
 }
 
 /**
- * Handle OOM error fallback by clearing database and retrying
+ * Strict HTTP/HTTPS URL validator.
  */
-export async function purgeOnOom(redisInstance) {
+export function validateHttpUrl(rawUrl, maxLength = 2048) {
+  if (typeof rawUrl !== "string") {
+    return { valid: false, error: "URL must be a string." };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, error: "URL is required." };
+  }
+  if (trimmed.length > maxLength) {
+    return { valid: false, error: `URL exceeds maximum length of ${maxLength} characters.` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { valid: false, error: "URL contains invalid control characters." };
+  }
+
+  let parsed;
   try {
-    console.warn("[Auto-Guard] OOM detected. Flushing DB to restore service...");
-    await redisInstance.flushDb();
-  } catch (err) {
-    console.error("[Auto-Guard] Flush failed:", err);
+    parsed = new URL(trimmed);
+  } catch (_) {
+    return { valid: false, error: "Invalid URL format." };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { valid: false, error: "Only HTTP and HTTPS URLs are allowed." };
+  }
+  if (!parsed.hostname) {
+    return { valid: false, error: "URL must include a valid hostname." };
+  }
+
+  return { valid: true, url: parsed.toString() };
+}
+
+/**
+ * Privacy-safe per-IP rate limiter using SHA-256 hashed IP.
+ */
+export async function checkRateLimit(redisInstance, ip, limit = 30, windowSec = 60) {
+  try {
+    const ipHash = createHash("sha256").update(String(ip || "unknown")).digest("hex").slice(0, 16);
+    const key = `rl:${ipHash}`;
+    const count = await redisInstance.incr(key);
+    if (count === 1) {
+      await redisInstance.expire(key, windowSec);
+    }
+    return { allowed: count <= limit, count, limit };
+  } catch (_) {
+    return { allowed: true, count: 0, limit };
   }
 }
 
 /**
- * Optimized Serialization Protocol:
+ * Compact Serialization Protocol:
  * Compact Format: "<clicks>|<created_ms>|<original_url>"
  * Legacy Format: JSON string '{"id":..., "original_url":..., "short_code":..., "clicks":...}'
  */
@@ -117,8 +158,7 @@ export function packLink(originalUrl, clicks = 0, createdAt = Date.now()) {
 export function unpackLink(shortCode, raw) {
   if (!raw) return null;
 
-  // 1. Backward compatibility for existing JSON data in production
-  if (typeof raw === "string" && raw.charCodeAt(0) === 123) { // '{'
+  if (typeof raw === "string" && raw.charCodeAt(0) === 123) {
     try {
       const obj = JSON.parse(raw);
       return {
@@ -126,12 +166,11 @@ export function unpackLink(shortCode, raw) {
         original_url: obj.original_url || "",
         short_code: obj.short_code || shortCode,
         clicks: typeof obj.clicks === "number" ? obj.clicks : 0,
-        created_at: obj.created_at || new Date().toISOString()
+        created_at: obj.created_at || new Date().toISOString(),
       };
     } catch (_) {}
   }
 
-  // 2. Compact delimited format: clicks|created_ms|original_url
   const firstPipe = raw.indexOf("|");
   if (firstPipe !== -1) {
     const secondPipe = raw.indexOf("|", firstPipe + 1);
@@ -145,25 +184,20 @@ export function unpackLink(shortCode, raw) {
         original_url: url,
         short_code: shortCode,
         clicks: parseInt(clicksStr, 10) || 0,
-        created_at: !isNaN(tsNum) ? new Date(tsNum).toISOString() : new Date().toISOString()
+        created_at: !isNaN(tsNum) ? new Date(tsNum).toISOString() : new Date().toISOString(),
       };
     }
   }
 
-  // Fallback
   return {
     id: shortCode,
     original_url: raw,
     short_code: shortCode,
     clicks: 0,
-    created_at: new Date().toISOString()
+    created_at: new Date().toISOString(),
   };
 }
 
-/**
- * Collision-safe Short Code Generator
- * Uses crypto.randomBytes with Base62 charset
- */
 const ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 export function generateShortCode(length = 5) {

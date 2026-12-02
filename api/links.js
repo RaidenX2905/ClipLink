@@ -1,40 +1,75 @@
-import { getRedis, packLink, unpackLink, generateShortCode, ensureFreeTierStorageSafety, purgeOnOom } from "./_redis.js";
+import {
+  getRedis,
+  packLink,
+  unpackLink,
+  generateShortCode,
+  checkStorageCapacity,
+  validateHttpUrl,
+  checkRateLimit,
+} from "./_redis.js";
+
+const SHORT_CODE_RE = /^[0-9A-Za-z_-]{1,32}$/;
+const ALLOWED_TTL_DAYS = new Set([0, 7, 30, 90, 365]);
+
+function applyCors(request, response) {
+  const origin = request.headers?.origin || "";
+  const allowedEnv = process.env.ALLOWED_ORIGIN || "";
+  const host = request.headers?.host || "";
+
+  let allowOrigin = "";
+  if (allowedEnv && origin === allowedEnv) {
+    allowOrigin = origin;
+  } else if (origin && host && (origin === `https://${host}` || origin === `http://${host}`)) {
+    allowOrigin = origin;
+  } else if (origin && /^https?:\/\/localhost(:\d+)?$/.test(origin)) {
+    allowOrigin = origin;
+  }
+
+  if (allowOrigin) {
+    response.setHeader("Access-Control-Allow-Origin", allowOrigin);
+    response.setHeader("Vary", "Origin");
+  }
+  response.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+}
 
 export default async function handler(request, response) {
-  // CORS
-  response.setHeader('Access-Control-Allow-Credentials', 'true');
-  response.setHeader('Access-Control-Allow-Origin', '*');
-  response.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  response.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version');
+  applyCors(request, response);
 
-  if (request.method === 'OPTIONS') return response.status(200).end();
+  if (request.method === "OPTIONS") {
+    return response.status(204).end();
+  }
 
   try {
     const redis = await getRedis();
 
-    // GET /api/links - returns recent links without blocking server
+    // GET /api/links?codes=abc,def - returns stats ONLY for caller's own codes
     if (request.method === "GET") {
-      let keys = [];
-      try {
-        const scanRes = await redis.scan(0, { MATCH: "link:*", COUNT: 20 });
-        keys = scanRes.keys || [];
-      } catch (_) {
-        keys = await redis.keys("link:*");
-      }
-
-      const topKeys = keys.slice(0, 10);
-      if (topKeys.length === 0) {
+      const rawCodes = typeof request.query?.codes === "string" ? request.query.codes : "";
+      if (!rawCodes.trim()) {
         return response.status(200).json({ links: [] });
       }
 
-      const rawValues = await redis.mGet(topKeys);
+      const codes = [...new Set(rawCodes.split(",").map((c) => c.trim()).filter((c) => SHORT_CODE_RE.test(c)))].slice(0, 50);
+      if (codes.length === 0) {
+        return response.status(200).json({ links: [] });
+      }
+
+      const linkKeys = codes.map((c) => `link:${c}`);
+      const clickKeys = codes.map((c) => `clicks:${c}`);
+      const [rawLinks, rawClicks] = await Promise.all([
+        redis.mGet(linkKeys),
+        redis.mGet(clickKeys),
+      ]);
+
       const links = [];
-      for (let i = 0; i < topKeys.length; i++) {
-        const key = topKeys[i];
-        const val = rawValues[i];
+      for (let i = 0; i < codes.length; i++) {
+        const val = rawLinks[i];
         if (val) {
-          const shortCode = key.replace(/^link:/, "");
-          links.push(unpackLink(shortCode, val));
+          const parsed = unpackLink(codes[i], val);
+          const atomicClicks = parseInt(rawClicks[i] || "0", 10) || 0;
+          parsed.clicks = (parsed.clicks || 0) + atomicClicks;
+          links.push(parsed);
         }
       }
 
@@ -43,41 +78,47 @@ export default async function handler(request, response) {
 
     // POST /api/links - create new shortened link
     if (request.method === "POST") {
-      const { originalUrl } = request.body || {};
-      if (!originalUrl || typeof originalUrl !== "string") {
-        return response.status(400).json({ error: "No URL" });
+      const clientIp = request.headers?.["x-forwarded-for"]?.split(",")[0]?.trim() || request.socket?.remoteAddress || "unknown";
+      const rl = await checkRateLimit(redis, clientIp, 30, 60);
+      if (!rl.allowed) {
+        return response.status(429).json({ error: "Rate limit exceeded. Please try again in a minute." });
       }
 
-      const trimmedUrl = originalUrl.trim();
+      const { originalUrl, ttlDays = 0 } = request.body || {};
+      const urlCheck = validateHttpUrl(originalUrl);
+      if (!urlCheck.valid) {
+        return response.status(400).json({ error: urlCheck.error });
+      }
+
+      const parsedTtl = Number(ttlDays) || 0;
+      const ttl = ALLOWED_TTL_DAYS.has(parsedTtl) ? parsedTtl : 0;
+      const ttlSeconds = ttl > 0 ? ttl * 86400 : null;
+
+      const capacity = await checkStorageCapacity(redis);
+      if (!capacity.ok) {
+        return response.status(507).json({ error: "Service storage capacity reached. Please try again later." });
+      }
+
       const now = Date.now();
-
-      // Check storage guard to prevent exceeding 30 MB free-tier limit
-      await ensureFreeTierStorageSafety(redis);
-
       let shortCode = "";
       let created = false;
 
       for (let attempt = 0; attempt < 5; attempt++) {
         shortCode = generateShortCode(5);
-        const packed = packLink(trimmedUrl, 0, now);
+        const packed = packLink(urlCheck.url, 0, now);
+        const setOpts = ttlSeconds ? { NX: true, EX: ttlSeconds } : { NX: true };
 
         try {
-          const setRes = await redis.set(`link:${shortCode}`, packed, { NX: true });
+          const setRes = await redis.set(`link:${shortCode}`, packed, setOpts);
           if (setRes === "OK" || setRes === true) {
             created = true;
             break;
           }
         } catch (setErr) {
           if (setErr.message && setErr.message.includes("OOM")) {
-            await purgeOnOom(redis);
-            const retryRes = await redis.set(`link:${shortCode}`, packed, { NX: true });
-            if (retryRes === "OK" || retryRes === true) {
-              created = true;
-              break;
-            }
-          } else {
-            throw setErr;
+            return response.status(507).json({ error: "Service storage capacity reached. Please try again later." });
           }
+          throw setErr;
         }
       }
 
@@ -87,10 +128,11 @@ export default async function handler(request, response) {
 
       const link = {
         id: shortCode,
-        original_url: trimmedUrl,
+        original_url: urlCheck.url,
         short_code: shortCode,
         clicks: 0,
-        created_at: new Date(now).toISOString()
+        created_at: new Date(now).toISOString(),
+        expires_in_days: ttl > 0 ? ttl : null,
       };
 
       return response.status(201).json({ link });
@@ -98,7 +140,7 @@ export default async function handler(request, response) {
 
     return response.status(405).json({ error: "Method not allowed" });
   } catch (error) {
-    console.error("Link Handler Error:", error);
-    return response.status(500).json({ error: error.message || "Internal server error" });
+    console.error("Link Handler Error:", error.message || "internal error");
+    return response.status(500).json({ error: "Internal server error" });
   }
 }
