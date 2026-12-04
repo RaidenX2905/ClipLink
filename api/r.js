@@ -23,9 +23,16 @@ export default async function handler(request, response) {
       return response.status(404).send("Link not found");
     }
 
-    // Atomic click increment awaited before response ends (serverless-safe)
+    // Atomic click increment awaited before response ends (serverless-safe) + TTL sync
     try {
-      await redis.incr(`clicks:${shortCode}`);
+      const clickKey = `clicks:${shortCode}`;
+      const [newCount, linkTtl] = await Promise.all([
+        redis.incr(clickKey),
+        redis.ttl(redisKey),
+      ]);
+      if (newCount === 1 && linkTtl > 0) {
+        await redis.expire(clickKey, linkTtl);
+      }
     } catch (_) {
       // Non-fatal: do not block redirect if counter increment fails
     }
